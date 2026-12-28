@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from rlm_tools_bsl.bsl_knowledge import mask_comments_and_strings
+from rlm_tools_bsl.bsl_knowledge import BSL_DECL_PREFIX_RE, mask_comments_and_strings
 from rlm_tools_bsl.format_detector import parse_bsl_path
 from rlm_tools_bsl.helpers import _SKIP_DIRS
 
@@ -55,13 +55,8 @@ _ANNOTATION_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Procedure/function definition following an annotation.
-# Префикс Асинх/Async обязателен: без него перехват асинхронной функции
-# оставался с пустым extension_method.
-_PROC_DEF_RE = re.compile(
-    r"^\s*(?:(?:Асинх|Async)\s+)?(?:Процедура|Функция|Procedure|Function)\s+(\w+)",
-    re.IGNORECASE,
-)
+# Объявление метода расширения: общая грамматика (``Асинх``, директивы в той же строке) и имя.
+_PROC_DEF_RE = re.compile(BSL_DECL_PREFIX_RE + r"(\w+)", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -858,16 +853,17 @@ def _scan_bsl_for_annotations(
         # Фиксированное окно в 3 строки оставляло без имени 7% перехватов на боевой
         # конфигурации, когда объявление отделено блоком комментариев.
         extension_method = ""
-        for j in range(i + 1, len(masked)):
-            stripped = masked[j].strip()
-            if not stripped or stripped.startswith(("#", "&")):
-                if _ANNOTATION_RE.search(masked[j]):
-                    break  # начался следующий перехват — этот остаётся без имени
-                continue
+        # Начинаем со строки самой аннотации: `&После("X") Процедура Y()` — тоже объявление.
+        for j in range(i, len(masked)):
+            if j > i and _ANNOTATION_RE.search(masked[j]):
+                break  # начался следующий перехват — этот остаётся без имени
             pm = _PROC_DEF_RE.match(masked[j])
             if pm:
                 extension_method = pm.group(1)
-            break
+                break
+            stripped = masked[j].strip()
+            if j > i and stripped and not stripped.startswith(("#", "&")):
+                break
 
         results.append(
             {

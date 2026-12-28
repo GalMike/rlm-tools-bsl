@@ -1787,3 +1787,24 @@ def test_unique_object_methods_ignores_a_source_path_that_names_a_foreign_catego
         assert res["unique_methods"] == 1 and res["unique_objects"] == 1, res
     finally:
         reader.close()
+
+
+def test_interceptor_declared_on_the_annotation_line(tmp_path):
+    """`&После("X") Процедура Y()` в одной строке: имя метода расширения найдено (issue #118); аннотация без
+    объявления чужой метод себе не приписывает."""
+    from rlm_tools_bsl.extension_detector import find_extension_overrides
+
+    _write(tmp_path / "Configuration.xml", _cf_extension_xml())
+    _write(
+        tmp_path / "CommonModules" / "М" / "Ext" / "Module.bsl",
+        '&После("А") Процедура мр_А()\nКонецПроцедуры\n\n'
+        '&Перед("Б")\n&НаСервере Асинх Процедура мр_Б()\nКонецПроцедуры\n\n'
+        '&Перед("В")\n&Вместо("Г") Процедура мр_Г()\nКонецПроцедуры\n',
+    )
+    rows = find_extension_overrides(str(tmp_path))
+    assert [(r["target_method"], r["extension_method"], r["line"]) for r in rows] == [
+        ("А", "мр_А", 1),
+        ("Б", "мр_Б", 4),
+        ("В", "", 8),
+        ("Г", "мр_Г", 9),
+    ]

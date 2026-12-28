@@ -42,8 +42,9 @@ from rlm_tools_bsl._index_workers import (
 )
 from rlm_tools_bsl.bsl_knowledge import (
     BSL_PATTERNS,
-    _merge_proc_continuations_with_mask,
     _split_params,
+    is_declaration_start,
+    join_signature,
     mask_comments_and_strings,
 )
 from rlm_tools_bsl.cache import _paths_hash
@@ -3715,6 +3716,31 @@ def _chunked(seq: list, size: int = 500):
         yield seq[i : i + size]
 
 
+# Корни ключевых слов объявления и конца метода: «КонецПроцедуры» содержит «процедур», «EndFunction» — «function».
+_PROC_KEYWORD_ROOTS = ("процедур", "функци", "procedure", "function")
+
+
+def _proc_keyword_lines(masked: list[str]) -> list[int]:
+    """Номера строк (0-based, по возрастанию), где есть корень ключевого слова метода, — остальные объявлением или
+    концом метода быть не могут.
+
+    Поиск подстроки по склеенному тексту вместо регулярки на каждой строке: таких строк в модуле единицы процентов.
+    Номер строки — счёт переводов строки, поэтому смена длины при ``lower()`` (``İ`` — два символа) ему не мешает."""
+    text = "\n".join(masked).lower()
+    found: set[int] = set()
+    for root in _PROC_KEYWORD_ROOTS:
+        line = counted = 0
+        pos = text.find(root)
+        while pos >= 0:
+            line += text.count("\n", counted, pos)
+            found.add(line)
+            counted = text.find("\n", pos)
+            if counted < 0:
+                break
+            pos = text.find(root, counted)
+    return sorted(found)
+
+
 def _parse_procedures_from_lines(lines: list[str], *, masked: list[str] | None = None) -> list[dict]:
     """Parse procedure/function definitions from a list of lines.
 
@@ -3738,70 +3764,45 @@ def _parse_procedures_from_lines(lines: list[str], *, masked: list[str] | None =
     """
     if masked is None:
         masked = mask_comments_and_strings(lines)
-    merged_lines, merged_masked, line_map = _merge_proc_continuations_with_mask(lines, masked)
-    total_merged = len(merged_lines)
-    total_orig = len(lines)
+    declarations: list[int] = []
+    ends: list[int] = []
+    for i in _proc_keyword_lines(masked):
+        if _PROC_END_RE.match(masked[i]):
+            ends.append(i)
+        elif is_declaration_start(masked[i]):
+            declarations.append(i)
 
+    total = len(lines)
     procedures: list[dict] = []
-    m_idx = 0
-    while m_idx < total_merged:
-        m = _PROC_DEF_RE.search(merged_masked[m_idx])
-        if not m:
-            m_idx += 1
+    free_from = 0  # первая строка после предыдущего метода
+    for start in declarations:
+        if start < free_from:
             continue
-
-        original = merged_lines[m_idx]
-        proc_type = m.group(1)
-        proc_name = m.group(2)
-        # params — из ОРИГИНАЛА по смещениям маски (см. докстринг).
-        params = original[m.start(3) : m.end(3)].strip() if m.group(3) is not None else ""
-        is_export = m.group(4) is not None and m.group(4).strip() != ""
-        line_number = line_map[m_idx]  # 1-based original line
-
-        # Body starts at the original line right after the merged signature row.
-        next_start = line_map[m_idx + 1] if m_idx + 1 < total_merged else total_orig + 1
-        scan_from = next_start - 1  # 0-based
-
-        end_line: int | None = None
-        for orig_idx in range(scan_from, total_orig):
-            # По маске: строковый литерал "КонецПроцедуры" в начале строки обманул бы
-            # заякоренный _PROC_END_RE и оборвал тело раньше времени.
-            if _PROC_END_RE.search(masked[orig_idx]):
-                end_line = orig_idx + 1
-                break
-
-        if end_line is None:
-            current = {
-                "name": proc_name,
-                "type": proc_type,
-                "line": line_number,
-                "is_export": is_export,
-                "end_line": total_orig,
-                "params": params,
-                "loc": total_orig - line_number + 1,
-                "body_line": next_start,
+        # params — из строки, где комментарии погашены, а строковые литералы целы, по смещениям маски (см. докстринг).
+        signature, signature_mask, last = join_signature(lines, masked, start)
+        free_from = last + 1
+        m = _PROC_DEF_RE.match(signature_mask)
+        if not m:
+            continue
+        # По маске: строковый литерал "КонецПроцедуры" в начале строки концом метода не считается.
+        end_pos = bisect.bisect_left(ends, last + 1)
+        closed = end_pos < len(ends)
+        end_line = ends[end_pos] + 1 if closed else total
+        procedures.append(
+            {
+                "name": m.group(2),
+                "type": m.group(1),
+                "line": start + 1,
+                "is_export": m.group(4) is not None,
+                "end_line": end_line,
+                "params": signature[m.start(3) : m.end(3)].strip(),
+                "loc": end_line - start,
+                "body_line": last + 2,
             }
-            procedures.append(current)
+        )
+        if not closed:
             break
-
-        current = {
-            "name": proc_name,
-            "type": proc_type,
-            "line": line_number,
-            "is_export": is_export,
-            "end_line": end_line,
-            "params": params,
-            "loc": end_line - line_number + 1,
-            "body_line": next_start,
-        }
-        procedures.append(current)
-
-        # Advance m_idx past the КонецПроцедуры line.
-        # Find the merged index whose line_map start > end_line.
-        new_m = m_idx + 1
-        while new_m < total_merged and line_map[new_m] <= end_line:
-            new_m += 1
-        m_idx = new_m
+        free_from = end_line
 
     return procedures
 

@@ -18,7 +18,13 @@ import pytest
 
 from rlm_tools_bsl.bsl_helpers import make_bsl_helpers
 from rlm_tools_bsl.bsl_index import _parse_procedures_from_lines
-from rlm_tools_bsl.bsl_knowledge import _merge_proc_continuations
+from rlm_tools_bsl.bsl_knowledge import (
+    _merge_proc_continuations,
+    _split_params,
+    bsl_declaration_search_pattern,
+    mask_comments_and_strings,
+)
+from rlm_tools_bsl.regex_safety import has_catastrophic_nesting
 from rlm_tools_bsl.format_detector import detect_format
 from rlm_tools_bsl.helpers import make_helpers
 
@@ -170,6 +176,156 @@ class TestLiveParser:
         assert body is not None
         assert "Процедура FourLine(a," in body
         assert "Возврат a + b;" in body
+
+
+def _parsed(text: str) -> list[tuple]:
+    """``(имя, строка, конец, экспорт, имена параметров)`` каждого метода."""
+    return [
+        (p["name"], p["line"], p["end_line"], p["is_export"], _split_params(p["params"]))
+        for p in _parse_procedures_from_lines(text.splitlines())
+    ]
+
+
+class TestInlineDirective:
+    """Директива компиляции или аннотация в одной строке с объявлением (issue #118)."""
+
+    @pytest.mark.parametrize(
+        "prefix",
+        [
+            "&НаСервере ",
+            "\t&НаКлиенте\t",
+            "&AtServer ",
+            '&После("Имя") ',
+            '&НаСервере &Вместо ("Имя") ',
+            "&НаСервере Асинх ",
+        ],
+    )
+    def test_method_is_seen(self, prefix):
+        text = f"{prefix}Функция Имя(А, Б) Экспорт\n\tВозврат 1;\nКонецФункции\n\nПроцедура Сосед()\nКонецПроцедуры"
+        assert _parsed(text) == [("Имя", 1, 3, True, ["А", "Б"]), ("Сосед", 5, 6, False, [])]
+
+    def test_directive_on_its_own_line_keeps_declaration_line(self):
+        assert _parsed("&НаСервере\nПроцедура П()\nКонецПроцедуры") == [("П", 2, 3, False, [])]
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "&НаСервереФункция Имя()",
+            "// &НаСервере Функция Имя()",
+            'А = "&НаСервере Функция Имя()";',
+            "&НаСервере Перем Имя;",
+        ],
+    )
+    def test_not_a_declaration(self, line):
+        assert _parsed(f"{line}\nКонецФункции") == []
+
+    def test_live_search_pattern(self):
+        import re
+
+        pattern = bsl_declaration_search_pattern("Имя")
+        assert not has_catastrophic_nesting(pattern)
+        assert re.search(pattern, '&НаСервере &После("Другое") Асинх Функция Имя()')
+        assert re.search(pattern, "Функция Имя()")
+        assert not re.search(pattern, "&НаСервере Функция ИмяДругое()")
+
+
+class TestExportOnNextLine:
+    """``Экспорт`` не в строке закрывающей скобки (issue #119)."""
+
+    @pytest.mark.parametrize(
+        "signature",
+        [
+            "Процедура П(А)\nЭкспорт",
+            "Процедура П(А) // пояснение\n\n\t// ещё\n\tЭкспорт // хвост",
+            "Процедура П(\n\tА\n)\nExport",
+        ],
+    )
+    def test_export_is_seen(self, signature):
+        text = f"{signature}\n\tФ();\nКонецПроцедуры"
+        assert _parsed(text) == [("П", 1, text.count("\n") + 1, True, ["А"])]
+
+    @pytest.mark.parametrize(
+        "body", ["\tЭкспортДанных();", "\t// Экспорт", '\tА = "\n\t|Экспорт";', "\tФ();\n\tЭкспорт = 1;"]
+    )
+    def test_body_is_not_export(self, body):
+        text = f"Процедура П()\n{body}\nКонецПроцедуры"
+        assert _parsed(text) == [("П", 1, text.count("\n") + 1, False, [])]
+
+    def test_call_right_after_the_bracket_is_not_export(self):
+        assert _parsed("Процедура П() ЭкспортДанных();\nКонецПроцедуры") == [("П", 1, 2, False, [])]
+
+    def test_body_starts_after_export(self):
+        proc = _parse_procedures_from_lines("Процедура П()\nЭкспорт\n\tФ();\nКонецПроцедуры".splitlines())[0]
+        assert proc["body_line"] == 3
+
+
+class TestCommentsInSignature:
+    """Комментарии между параметрами многострочной сигнатуры (issue #120)."""
+
+    def test_comments_do_not_reach_parameter_names(self):
+        text = textwrap.dedent("""\
+            Процедура П(Знач А, // первый, он же главный
+                // отдельная строка
+                Б = "//не комментарий, а значение", // второй (по умолчанию)
+                В = "кавычка "" внутри") Экспорт
+            КонецПроцедуры""")
+        proc = _parse_procedures_from_lines(text.splitlines())[0]
+        assert _split_params(proc["params"]) == ["А", "Б", "В"]
+        assert "главный" not in proc["params"] and "по умолчанию" not in proc["params"]
+        assert '"//не комментарий, а значение"' in proc["params"]
+        assert '"кавычка "" внутри"' in proc["params"]
+        assert proc["is_export"] is True
+
+    def test_signature_and_mask_stay_aligned(self):
+        from rlm_tools_bsl.bsl_knowledge import _merge_proc_continuations_with_mask
+
+        lines = ["Процедура П(А, // раз", '  Б = "x // y",   ', "  В) // два"]
+        merged, masked, line_map = _merge_proc_continuations_with_mask(lines, mask_comments_and_strings(lines))
+        assert [len(x) for x in merged] == [len(x) for x in masked]
+        assert line_map == [1]
+
+
+class TestIndexAndLiveAgree:
+    """Обе ветки отвечают одним разбором: индекс и чтение модуля расходиться не могут."""
+
+    def test_same_methods(self, tmp_path, monkeypatch):
+        from rlm_tools_bsl.bsl_index import IndexBuilder, IndexReader
+
+        monkeypatch.setenv("RLM_INDEX_DIR", str(tmp_path / "idx"))
+        cf = tmp_path / "cf"
+        rel = "CommonModules/Модуль/Ext/Module.bsl"
+        _write(cf / "Configuration.xml", "<Configuration/>")
+        _write(
+            cf / rel,
+            "&НаСервере Функция Первая(А, // раз, два\n\tБ)\nЭкспорт\n\tВторая();\nКонецФункции\n\n"
+            '&НаКлиенте Процедура Вторая(В = "(")\nКонецПроцедуры\n',
+        )
+        reader = IndexReader(IndexBuilder().build(str(cf)))
+        answers = []
+        try:
+            for idx_reader in (reader, None):
+                base, resolve_safe = make_helpers(str(cf), idx_reader=idx_reader)
+                bsl = make_bsl_helpers(
+                    str(cf), resolve_safe, base["read_file"], base["grep"], base["glob_files"], idx_reader=idx_reader
+                )
+                answers.append(
+                    [
+                        (p["name"], p["type"], p["line"], p["end_line"], p["is_export"], p["params"])
+                        for p in bsl["extract_procedures"](rel)
+                    ]
+                )
+                found = bsl["find_definition"]("Первая")["definitions"]
+                assert [(d["file"], d["line"]) for d in found] == [(rel, 1)]
+                assert [c["caller_name"] for c in bsl["find_callers_context"]("Вторая", "Модуль")["callers"]] == [
+                    "Первая"
+                ]
+        finally:
+            reader.close()
+        assert answers[0] == answers[1]
+        assert answers[0] == [
+            ("Первая", "Функция", 1, 5, True, ["А", "Б"]),
+            ("Вторая", "Процедура", 7, 8, False, ["В"]),
+        ]
 
 
 class _FakeReader:

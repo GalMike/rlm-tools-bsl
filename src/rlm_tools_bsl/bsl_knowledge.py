@@ -27,7 +27,13 @@ BSL_DECL_KIND_ALT = r"Процедура|Функция|Procedure|Function"
 # Префикс объявления ДО ИМЕНИ: годится для ПОСТРОЧНОГО grep, где полная форма
 # ``procedure_def`` не подходит — она требует ЗАКРЫВАЮЩУЮ скобку на той же
 # строке, и многострочная сигнатура не совпала бы вовсе.
-BSL_DECL_PREFIX_RE = rf"^\s*(?:(?:{BSL_ASYNC_PREFIX_ALT})\s+)?(?:{BSL_DECL_KIND_ALT})\s+"
+# Директивы компиляции и аннотации расширений могут стоять в одной строке с объявлением:
+# ``&НаСервере Функция X()``, ``&После("X") Процедура Y()``. Переход на другую строку сюда не
+# входит: строка объявления — та, где стоит ключевое слово. ``\b`` не даёт поделить слитное
+# ``&НаСервереФункция`` на директиву и ключевое слово.
+BSL_INLINE_ANNOTATIONS = r"(?:&\w+\b(?:[^\S\n]*\([^()\n]*\))?[^\S\n]*)*"
+BSL_DECL_START = rf"^\s*{BSL_INLINE_ANNOTATIONS}(?:(?:{BSL_ASYNC_PREFIX_ALT})\s+)?"
+BSL_DECL_PREFIX_RE = rf"{BSL_DECL_START}(?:{BSL_DECL_KIND_ALT})\s+"
 
 
 def bsl_declaration_search_pattern(method_name: str) -> str:
@@ -36,15 +42,18 @@ def bsl_declaration_search_pattern(method_name: str) -> str:
     Ищется только НАЧАЛО объявления — до имени и границы слова. Скобки,
     параметры и ``Экспорт`` разбирает полноценный парсер по найденным файлам;
     дублировать его в grep-паттерне не нужно и вредно.
+
+    Директивы в той же строке описаны здесь шире, чем в ``BSL_DECL_START`` (``&`` и что угодно до слова): вложенных
+    кванторов точной формы не пропускает страж ``has_catastrophic_nesting``, а лишнего кандидата отсеет разбор.
     """
-    return rf"(?i){BSL_DECL_PREFIX_RE}{re.escape(method_name)}\b"
+    return rf"(?i)^\s*(?:&.*\W)?(?:(?:{BSL_ASYNC_PREFIX_ALT})\s+)?(?:{BSL_DECL_KIND_ALT})\s+{re.escape(method_name)}\b"
 
 
 BSL_PATTERNS = {
     # Заякорен на начало строки (v1.33.0): неякорный поиск ловил объявления из
     # комментариев и строковых литералов. Префикс Асинх/Async — non-capturing,
     # нумерация групп 1..4 сохранена, поэтому call-site'ы правки не требуют.
-    "procedure_def": rf"^\s*(?:(?:{BSL_ASYNC_PREFIX_ALT})\s+)?({BSL_DECL_KIND_ALT})\s+(\w+)\s*\(([^)]*)\)\s*(Экспорт|Export)?",
+    "procedure_def": rf"{BSL_DECL_START}({BSL_DECL_KIND_ALT})\s+(\w+)\s*\(([^)]*)\)(?:\s*(Экспорт|Export)\b)?",
     "procedure_end": r"^\s*(КонецПроцедуры|КонецФункции|EndProcedure|EndFunction)",
     "export_marker": r"\)\s*(Экспорт|Export)\s*$",
     "module_call": r"(\w+)\.(\w+)\s*\(",
@@ -192,10 +201,8 @@ def _normalize_method_params(rows: list[dict]) -> list[dict]:
 # Note: matches the START of a Procedure/Function declaration that opens a
 # paren-list. The actual `procedure_def` regex (above) requires a balanced
 # `([^)]*)` — too strict for multi-line cases where `)` lives on a later row.
-_PROC_DEF_PREFIX_RE = re.compile(
-    r"^\s*(?:(?:Асинх|Async)\s+)?(?:Процедура|Функция|Procedure|Function)\s+\w+\s*\(",
-    re.IGNORECASE,
-)
+_PROC_DEF_PREFIX_RE = re.compile(rf"{BSL_DECL_PREFIX_RE}\w+\s*\(", re.IGNORECASE)
+_EXPORT_LINE_RE = re.compile(r"\s*(?:Экспорт|Export)\b", re.IGNORECASE)
 _PROC_STRING_LITERAL_RE = re.compile(r'"[^"\r\n]*"')
 
 
@@ -315,6 +322,67 @@ def _count_unquoted_parens(line: str) -> tuple[int, int]:
     return sanitized.count("("), sanitized.count(")")
 
 
+def is_declaration_start(masked_line: str) -> bool:
+    """Строка маски начинает объявление: ключевое слово, имя и ``(``."""
+    return "(" in masked_line and _PROC_DEF_PREFIX_RE.match(masked_line) is not None
+
+
+def join_signature(lines: list[str], masked: list[str], start: int) -> tuple[str, str, int]:
+    """Сигнатура объявления, которое начинается в строке *start* (0-based), одной логической строкой.
+
+    Returns:
+        ``(сигнатура, её маска, индекс последней вошедшей строки)``. Обе строки одной длины, поэтому смещения групп
+        регекса, посчитанные по маске, применимы к сигнатуре.
+
+    Решение о склейке принимается ПО МАСКЕ. Кроме строк до закрывающей скобки в сигнатуру входит ``Экспорт`` с
+    ближайшей непустой строки после неё. Комментарии многострочной сигнатуры в результат не попадают: после склейки
+    в одну строку уже не видно, где комментарий кончается, и он стал бы частью имени параметра. Строковые значения по
+    умолчанию сохраняются дословно.
+
+    Hard caps: 100 строк / 2000 символов на сигнатуру и стоп на следующем объявлении — защита от разбега на битых
+    файлах с несбалансированной ``(`` (выход по потолку тоже даёт одну строку, иначе были бы дубли совпадений).
+    """
+    total = len(lines)
+    mline = masked[start]
+    last = start
+    open_count, close_count = _count_unquoted_parens(mline)
+    balance = open_count - close_count
+    if balance > 0:
+        size = len(lines[start])
+        for j in range(start + 1, min(start + _MULTILINE_HARD_CAP_LINES, total)):
+            # Следующее объявление в сигнатуру входить не может: на битом файле склейка остановится ДО него, и
+            # соседняя процедура не будет поглощена при любом потолке.
+            if is_declaration_start(masked[j]):
+                break
+            size += 1 + len(lines[j])
+            opened, closed = _count_unquoted_parens(masked[j])
+            balance += opened - closed
+            last = j
+            if balance <= 0 or size > _MULTILINE_HARD_CAP_CHARS:
+                break
+    if balance <= 0 and masked[last].rstrip().endswith(")"):
+        for j in range(last + 1, total):
+            if not masked[j].strip():
+                continue
+            if _EXPORT_LINE_RE.match(masked[j]):
+                last = j
+            break
+    if last == start:
+        return lines[start], mline, start
+
+    source = lines[start : last + 1]
+    parts: list[str] = []
+    mask_parts: list[str] = []
+    for raw, kept, code in zip(
+        source, mask_comments_and_strings(source, keep_string_content=True), masked[start : last + 1]
+    ):
+        if kept != raw:  # комментарий погашен пробелами — хвост из них не нужен
+            kept = kept.rstrip()
+        parts.append(kept)
+        mask_parts.append(code[: len(kept)])
+    return " ".join(parts), " ".join(mask_parts), last
+
+
 def _merge_proc_continuations_with_mask(
     lines: list[str],
     masked: list[str],
@@ -332,59 +400,20 @@ def _merge_proc_continuations_with_mask(
         ``merged_lines[i]`` и ``merged_masked[i]`` посимвольно одинаковой длины,
         поэтому смещения групп регекса, посчитанные по маске, применимы к оригиналу.
 
-    Решение о склейке принимается ПО МАСКЕ, поэтому закомментированное объявление с
-    несбалансированной скобкой больше не проглатывает соседей.
-
-    Hard caps: 100 строк / 2000 символов на сигнатуру и стоп на следующем объявлении
-    процедуры — защита от разбега на битых файлах с несбалансированной `(` (v1.42.0:
-    строчный потолок поднят с 20, соседнее объявление склейкой не поглощается).
+    Правила склейки — в ``join_signature``.
     """
     merged_lines: list[str] = []
     merged_masked: list[str] = []
     line_map: list[int] = []
-
-    total = len(lines)
     i = 0
-    while i < total:
-        line = lines[i]
-        mline = masked[i]
-        # Префикс объявления требует «(» в той же строке: без нее регулярку не зовем.
-        if "(" in mline and _PROC_DEF_PREFIX_RE.match(mline):
-            open_count, close_count = _count_unquoted_parens(mline)
-            balance = open_count - close_count
-            if balance > 0:
-                combined = line
-                combined_mask = mline
-                start_original = i + 1
-                last_index = i
-                for j in range(i + 1, min(i + _MULTILINE_HARD_CAP_LINES, total)):
-                    # Следующее объявление процедуры в сигнатуру входить не может: на битом файле
-                    # с несбалансированной '(' склейка остановится ДО него, и соседняя процедура
-                    # не будет поглощена при любом потолке.
-                    if "(" in masked[j] and _PROC_DEF_PREFIX_RE.match(masked[j]):
-                        break
-                    combined = combined + " " + lines[j]
-                    combined_mask = combined_mask + " " + masked[j]
-                    o, c = _count_unquoted_parens(masked[j])
-                    balance += o - c
-                    last_index = j
-                    if balance <= 0:
-                        break
-                    if len(combined) > _MULTILINE_HARD_CAP_CHARS:
-                        break
-                # Весь пролёт становится одной логической строкой независимо от того,
-                # достигнут ли баланс (выход по hard-cap тоже схлопывается, иначе
-                # вызывающий получил бы дубли совпадений сигнатуры).
-                merged_lines.append(combined)
-                merged_masked.append(combined_mask)
-                line_map.append(start_original)
-                i = last_index + 1
-                continue
+    while i < len(lines):
+        line, mline, last = lines[i], masked[i], i
+        if is_declaration_start(mline):
+            line, mline, last = join_signature(lines, masked, i)
         merged_lines.append(line)
         merged_masked.append(mline)
         line_map.append(i + 1)
-        i += 1
-
+        i = last + 1
     return merged_lines, merged_masked, line_map
 
 

@@ -285,7 +285,7 @@ _MOVEMENTS_LIVE_RE = re.compile(r"(?:Движения|RegisterRecords)\s*\.\s*(?
 # строки между ключевым словом и именем, и multiline-сигнатуру (имя всегда в одной строке с
 # ключевым словом, продолжение уезжает внутрь скобок).
 _POSTING_HANDLER_DECL_RE = re.compile(
-    r"^\s*(?:Процедура|Функция|Procedure|Function)\s+ОбработкаПроведения\b",
+    BSL_DECL_PREFIX_RE + r"ОбработкаПроведения\b",
     re.IGNORECASE | re.MULTILINE,
 )
 # CFE-перехваты проведения живут в том же ObjectModule, но имя процедуры у них произвольное:
@@ -298,7 +298,7 @@ _CFE_POSTING_ANNOTATION_RE = re.compile(
     re.IGNORECASE,
 )
 _ANY_PROC_DECL_RE = re.compile(
-    r"^\s*(?:Процедура|Функция|Procedure|Function)\s+(\w+)\b",
+    BSL_DECL_PREFIX_RE + r"(\w+)\b",
     re.IGNORECASE,
 )
 _CFE_POSTING_REPLACEMENTS = frozenset({"вместо", "изменениеиконтроль"})
@@ -3723,81 +3723,22 @@ def make_bsl_helpers(
     def _parse_procedures(path: str) -> list[dict]:
         """Parse BSL file — internal, result gets cached by LazyDict.
 
-        Handles multi-line procedure signatures (``Процедура X(a,\n  b)``) by
-        merging continuation lines before matching ``BSL_PATTERNS['procedure_def']``.
-        ``end_line`` is taken from the original line list.
-
-        v1.33.0 (паритет с билдером): и матч, и склейка, и поиск ``КонецПроцедуры``
-        идут по МАСКЕ — объявления из комментариев и строковых литералов больше не
-        попадают в результат, а фальшивый конец в литерале не обрывает тело.
+        Разбор — тот же ``_parse_procedures_from_lines``, что у сборщика индекса: ответ с индексом и без него
+        расходиться не может.
         """
-        content = _ext_read_file(path)
-        lines = content.splitlines()
-        masked = mask_comments_and_strings(lines)
-        merged_lines, merged_masked, line_map = _merge_proc_continuations_with_mask(lines, masked)
-        total_orig = len(lines)
-        total_merged = len(merged_lines)
-
-        proc_def_re = re.compile(BSL_PATTERNS["procedure_def"], re.IGNORECASE)
-        proc_end_re = re.compile(BSL_PATTERNS["procedure_end"], re.IGNORECASE)
-
-        procedures: list[dict] = []
-        m_idx = 0
-        while m_idx < total_merged:
-            m = proc_def_re.search(merged_masked[m_idx])
-            if not m:
-                m_idx += 1
-                continue
-
-            proc_type = m.group(1)
-            proc_name = m.group(2)
-            # v1.18.0 Фикс 2: params -> list[str] имён параметров (на агент-границе).
-            # Срез берётся из ОРИГИНАЛА по смещениям маски (та же длина) и ОБЯЗАТЕЛЬНО
-            # идёт через _split_params: публичный контракт — list[str], не str.
-            raw_params = merged_lines[m_idx][m.start(3) : m.end(3)] if m.group(3) is not None else ""
-            params = _split_params(raw_params)
-            is_export = m.group(4) is not None and m.group(4).strip() != ""
-            line_number = line_map[m_idx]  # 1-based
-
-            next_start = line_map[m_idx + 1] if m_idx + 1 < total_merged else total_orig + 1
-            scan_from = next_start - 1
-
-            end_line: int | None = None
-            for orig_idx in range(scan_from, total_orig):
-                if proc_end_re.search(masked[orig_idx]):
-                    end_line = orig_idx + 1
-                    break
-
-            if end_line is None:
-                procedures.append(
-                    {
-                        "name": proc_name,
-                        "type": proc_type,
-                        "line": line_number,
-                        "is_export": is_export,
-                        "end_line": total_orig,
-                        "params": params,
-                    }
-                )
-                break
-
-            procedures.append(
-                {
-                    "name": proc_name,
-                    "type": proc_type,
-                    "line": line_number,
-                    "is_export": is_export,
-                    "end_line": end_line,
-                    "params": params,
-                }
-            )
-
-            new_m = m_idx + 1
-            while new_m < total_merged and line_map[new_m] <= end_line:
-                new_m += 1
-            m_idx = new_m
-
-        return procedures
+        # v1.18.0 Фикс 2: публичный контракт `params` — list[str] имён, поэтому сырая сигнатура общего разбора
+        # ОБЯЗАТЕЛЬНО идёт через _split_params.
+        return [
+            {
+                "name": proc["name"],
+                "type": proc["type"],
+                "line": proc["line"],
+                "is_export": proc["is_export"],
+                "end_line": proc["end_line"],
+                "params": _split_params(proc["params"]),
+            }
+            for proc in _parse_procedures_from_lines(_ext_read_file(path).splitlines())
+        ]
 
     def _attach_overrides(result: list[dict], overrides_map: dict | None) -> None:
         """Mutate ``result`` in place: attach ``overridden_by`` from a
@@ -14060,7 +14001,7 @@ def make_bsl_helpers(
             _POSTING_HANDLER_DECL_RE
             if method_name.casefold() == "обработкапроведения"
             else re.compile(
-                r"^\s*(?:Процедура|Функция|Procedure|Function)\s+" + re.escape(method_name) + r"\b",
+                BSL_DECL_PREFIX_RE + re.escape(method_name) + r"\b",
                 re.IGNORECASE | re.MULTILINE,
             )
         )
@@ -14081,11 +14022,12 @@ def make_bsl_helpers(
             annotation_match = _CFE_POSTING_ANNOTATION_RE.match(line)
             if not annotation_match:
                 continue
-            for candidate in lines[pos + 1 :]:
+            # Со строки самой аннотации: объявление может стоять сразу после неё.
+            for candidate in lines[pos:]:
                 stripped = candidate.strip()
-                if not stripped or stripped.startswith("//") or stripped.startswith(("#", "&")):
-                    continue
                 proc_match = _ANY_PROC_DECL_RE.match(candidate)
+                if not proc_match and (not stripped or stripped.startswith(("//", "#", "&"))):
+                    continue
                 if proc_match:
                     result.append(
                         {
@@ -15200,10 +15142,7 @@ def make_bsl_helpers(
         # Комментарии здесь уже вырезаны, поэтому закомментированная процедура в набор не попадёт
         # (в отличие от таблицы methods, куда билдер её кладёт).
         local_methods = {
-            name.casefold()
-            for name in re.findall(
-                r"^\s*(?:Процедура|Функция|Procedure|Function)\s+(\w+)", code, re.IGNORECASE | re.MULTILINE
-            )
+            name.casefold() for name in re.findall(BSL_DECL_PREFIX_RE + r"(\w+)", code, re.IGNORECASE | re.MULTILINE)
         }
 
         indexed_common_module_paths: dict[str, list[str]] = {}
@@ -15478,7 +15417,7 @@ def make_bsl_helpers(
         # обработчике разрешается в общий модуль, — и точный маршрут find_definition подменялся
         # широким поиском. Модульные же переменные (Перем до процедур) и присваивания в главном
         # разделе видимы обработчику ЗАКОННО — их из области не выкидываем.
-        _first_proc = re.search(r"^\s*(?:Процедура|Функция|Procedure|Function)\b", code, re.IGNORECASE | re.MULTILINE)
+        _first_proc = re.search(BSL_DECL_PREFIX_RE, code, re.IGNORECASE | re.MULTILINE)
         _module_prelude = code[: _first_proc.start()] if _first_proc else code
         _proc_ends = list(_PROC_END_RE.finditer(code))
         _module_trailing = code[_proc_ends[-1].end() :] if _proc_ends else ""

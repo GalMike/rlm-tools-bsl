@@ -279,7 +279,7 @@ class TestFindDefinition:
         def _boom(*a, **kw):
             raise OSError("denied")
 
-        monkeypatch.setattr(mod, "_merge_proc_continuations_with_mask", _boom)
+        monkeypatch.setattr(mod, "_parse_procedures_from_lines", _boom)
         res = bsl["find_definition"]("ЦелеваяПроцедура", "ОбщийМодуль")
         assert res["_meta"]["failed_parse_files"] > 0
         assert res["_meta"]["total_exact"] is False
