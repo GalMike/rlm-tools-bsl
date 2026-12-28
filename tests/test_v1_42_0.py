@@ -125,7 +125,7 @@ class TestSchemaV17:
         res = IndexBuilder().update(str(base))
         # v1.47.0: прежде здесь стояло "schema upgrade v16->17" — пересборка идёт в текущее поколение v18
         # v1.50.0: прежде здесь стояло "schema upgrade v16->18" — текущее поколение v19
-        assert res["rebuild_reason"] == "schema upgrade v16->19"
+        assert res["rebuild_reason"] == "schema upgrade v16->20"
 
     def test_reader_on_v16_index_has_no_call_audit(self, built_v16_copy):
         db_path, _base = built_v16_copy

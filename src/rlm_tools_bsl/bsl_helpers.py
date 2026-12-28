@@ -44,6 +44,7 @@ from rlm_tools_bsl.bsl_index import (
     _REGISTER_REF_HEADS,
     _extract_callback_edges,
     _extract_calls_from_body,
+    _extract_module_body_calls,
     _blank_signature_tail,
     _extract_header_comment,
     file_matches_index_stat,
@@ -1625,6 +1626,8 @@ _EXT_ZERO_HINT = (
     "проверить partial и _meta.reasons."
 )
 _EXT_PARTIAL_NOTE = " Слой вызовов расширений неполный (_meta.extension_layer='partial'): ноль не окончательный."
+# Процедур-вызывающих нет, но метод вызывает код вне процедур.
+_MODULE_BODY_CALLERS_HINT = "Метод вызывают из тела модуля (код вне процедур): места — в _meta.module_body_callers."
 # v1.46.0 (Д15): `target_exact=True` значит «цель разрешена в один модуль», а не «вызывающие точные» — при нуле
 # точных рёбер строки найдены по имени (на боевых конфигурациях — в основном вызовы одноимённого метода ДРУГОГО
 # объекта через переменную), и без подсказки это читалось как точный ответ.
@@ -5503,8 +5506,21 @@ def make_bsl_helpers(
             # быть двух мест, куда смотреть.
             arg_warning = f"{arg_warning} {_bound_warning}".strip() if arg_warning else _bound_warning
 
+        fs_body_rows: list[dict] | None = None  # вызовы из тела модулей, найденные чтением файлов
+
         def _tag(res: dict) -> dict:
-            """Прокинуть arg_warning в _meta любого возвращаемого результата."""
+            """Прокинуть arg_warning и вызовы из тела модулей в _meta любого возвращаемого результата."""
+            meta = res["_meta"]
+            body_rows = fs_body_rows
+            if body_rows is None and idx_reader is not None:
+                try:
+                    body_rows = idx_reader.get_module_body_callers(proc_name, meta.get("target_key"))
+                except Exception:
+                    body_rows = None
+            if body_rows:
+                meta["module_body_callers"] = body_rows
+                if not res["callers"] and not meta.get("total_callers"):
+                    meta["hint"] = f"{_MODULE_BODY_CALLERS_HINT} {meta.get('hint', '')}".strip()
             if arg_warning and isinstance(res, dict) and isinstance(res.get("_meta"), dict):
                 res["_meta"]["arg_warning"] = arg_warning
             return res
@@ -5770,10 +5786,15 @@ def make_bsl_helpers(
             start, end = proc["line"], (proc["end_line"] or len(lines) + 1) - 1
             found: set[int] = set()
             for callee, line, _via, _kind in _extract_callback_edges(lines[start:end], start):
-                name = callee if non_export_scope or "." in proc_name else callee.rpartition(".")[2]
-                if name.lower() == proc_lower:
+                if _names_target(callee):
                     found.add(line - 1)
             return found
+
+        def _names_target(callee: str) -> bool:
+            name = callee if non_export_scope or "." in proc_name else callee.rpartition(".")[2]
+            return name.lower() == proc_lower
+
+        fs_body_rows = []
 
         for rel, info in page_files:
             try:
@@ -5781,6 +5802,18 @@ def make_bsl_helpers(
                 lines = content.splitlines()
                 procs = extract_procedures(rel)
                 has_callbacks = _has_callback_marker(content)
+                fs_body_rows.extend(
+                    {
+                        "file": rel,
+                        "line": line,
+                        "object_name": info.object_name,
+                        "category": info.category,
+                        "module_type": info.module_type,
+                        "call_kind": kind or "call",
+                    }
+                    for callee, line, _via, kind in _extract_module_body_calls(lines, procs)
+                    if _names_target(callee)
+                )
 
                 if non_export_scope:
                     # Неэкспортная цель: только вызов по имени без точки. Точка перед именем ищется по
@@ -6114,6 +6147,8 @@ def make_bsl_helpers(
                 "meta": node_meta,
                 "callers": node_callers,
             }
+            if meta.get("module_body_callers"):
+                node["module_body_callers"] = meta["module_body_callers"]
             # Opt-in leaf annotation: non-call inbound edges (subscriptions, form
             # events, scheduled jobs, CFE overrides). Reuse the SAME hint as the
             # callers query (on descent = caller's rel_path → exact mode for free).
@@ -25507,6 +25542,9 @@ def make_bsl_helpers(
         "  #   'callback' — процедуру НАЗНАЧАЮТ обработчиком: Новый ОписаниеОповещения('Метод', Модуль) (и обработчик\n"
         "  #   ошибки) либо ПодключитьОбработчикОжидания('Метод'); строка — место назначения, видно и без индекса.\n"
         "  #   Имя метода, заданное не литералом, ребра не дает.\n"
+        "  # ТЕЛО МОДУЛЯ: вызовы из кода вне процедур (после последней процедуры) процедуры-вызывающей не имеют и\n"
+        "  #   в callers не входят — _meta.module_body_callers:[{file, line, object_name, category, module_type,\n"
+        "  #   call_kind}], ключ есть, только когда они нашлись. Тела модулей расширений не читаются.\n"
         "  # РАСШИРЕНИЯ: сессия основной конфигурации с расширениями (индекс v17): вызывающие из\n"
         "  #   модулей расширений идут после строк индекса (file вида ../cfe/...), их число —\n"
         "  #   _meta.extension_rows; module_hint=путь модуля расширения — вызывающие процедуры\n"

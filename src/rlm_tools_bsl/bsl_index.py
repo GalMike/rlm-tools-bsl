@@ -156,7 +156,7 @@ OLD_INDEX_GAPS: tuple[tuple[int, str], ...] = (
     (
         20,
         "граф вызовов не видит обработчиков, назначенных по имени (Новый ОписаниеОповещения, "
-        "ПодключитьОбработчикОжидания)",
+        "ПодключитьОбработчикОжидания), и вызовов из тела модуля вне процедур",
     ),
 )
 
@@ -1470,6 +1470,17 @@ CREATE TABLE IF NOT EXISTS regions (
 );
 CREATE INDEX IF NOT EXISTS idx_regions_module ON regions(module_id);
 CREATE INDEX IF NOT EXISTS idx_regions_name ON regions(name COLLATE NOCASE);
+
+-- v20: вызовы из тела модуля (код после последней процедуры). Процедуры-владельца у них нет, поэтому
+-- в calls (caller_id NOT NULL) им не место; таблица маленькая: такой код есть у единиц модулей из тысяч.
+CREATE TABLE IF NOT EXISTS module_body_calls (
+    module_id INTEGER NOT NULL REFERENCES modules(id),
+    callee_name TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    callee_via TEXT,
+    call_kind TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_module_body_calls_module ON module_body_calls(module_id);
 
 CREATE TABLE IF NOT EXISTS module_headers (
     module_id INTEGER PRIMARY KEY REFERENCES modules(id),
@@ -4026,19 +4037,22 @@ def _extract_callback_edges(
     ``line`` — строка с ``Новый ОписаниеОповещения(`` либо ``ПодключитьОбработчикОжидания(``. Учитываются только имена,
     записанные литералом; вычисляемое имя ребра не даёт. ``masked`` — готовая маска тела."""
     full = masked if masked is not None else mask_comments_and_strings(body_lines)
-    text_full = "\n".join(full)
-    text_keep: str | None = None
+    text_full, text_raw = "\n".join(full), "\n".join(body_lines)
     out: list[tuple[str, int, str | None, str]] = []
     for m in _CALLBACK_RE.finditer(text_full):
-        if text_keep is None:
-            text_keep = "\n".join(mask_comments_and_strings(body_lines, keep_string_content=True))
         line = body_start + 1 + text_full.count("\n", 0, m.start())
+        # Аргументы делятся по маске, она той же длины, что и текст: из исходника берётся только литерал имени.
+        args: list[str] = []
+        pos = m.end()
+        for arg in _split_call_args(text_full, pos, 5 if m.group("notify") else 1) or []:
+            first, last = arg.find('"'), arg.rfind('"')
+            literal = text_raw[pos + first : pos + last + 1] if first >= 0 else ""
+            args.append(arg[:first] + literal + arg[last + 1 :] if literal else arg)
+            pos += len(arg) + 1
+        args += [""] * (5 - len(args))
         if m.group("notify"):
-            args = _split_call_args(text_keep, m.end(), 5) or []
-            args += [""] * (5 - len(args))
             pairs = [(args[0], args[1]), (args[3], args[4])]
         else:
-            args = _split_call_args(text_keep, m.end(), 1) or [""]
             pairs = [(args[0], _receiver_before(text_full, m.start()))]
         for name_arg, module_arg in pairs:
             callee = _callback_callee(name_arg, module_arg)
@@ -5342,6 +5356,48 @@ def _extract_calls_from_body(
             )
         )
     return calls
+
+
+def _extract_module_body_calls(
+    lines: list[str],
+    methods: list[dict],
+    *,
+    masked: list[str] | None = None,
+    line_states: list[bool] | None = None,
+) -> list[tuple[str, int, str | None, str | None]]:
+    """Вызовы из тела модуля: ``(callee_name, line, via, kind)``, ``kind`` — ``None`` либо ``'callback'``.
+
+    Тело — код после последней процедуры: по грамматике языка раньше его быть не может. Если там встретился конец
+    метода, объявление этого метода не разобрано, и его код телом модуля не считается."""
+    start = max((m["end_line"] or len(lines) for m in methods), default=0)
+    if not any("(" in line for line in lines[start:]):
+        return []
+    if masked is None or line_states is None:
+        line_states = []
+        masked = mask_comments_and_strings(lines, line_states=line_states)
+    if any(_PROC_END_RE.match(line) for line in masked[start:]):
+        return []
+    found = _extract_calls_from_body(lines, start, len(lines) + 1, module_mask=(masked, line_states))
+    return [call for call in found if call[3] in (None, "callback")]
+
+
+def _module_body_call_hits(callee: str, via: str | None, caller_path: str, proc_name: str, target: dict | None) -> bool:
+    """Ведёт ли вызов из тела модуля в ``proc_name``. ``target`` — модуль точно известной цели (``rel_path``,
+    ``object_name``, ``category``, ``module_type``); ``None`` — отбор только по имени."""
+    if "." in proc_name:
+        return callee.casefold() == proc_name.casefold()
+    head, _, method = callee.rpartition(".")
+    if method.casefold() != proc_name.casefold():
+        return False
+    if target is None:
+        return True
+    if not head:
+        return "." not in callee and caller_path == target["rel_path"]
+    if head.casefold() != (target["object_name"] or "").casefold():
+        return False
+    if via:
+        return via == target["category"] and target["module_type"] == "ManagerModule"
+    return target["category"] == "CommonModules"
 
 
 # ---------------------------------------------------------------------------
@@ -8937,6 +8993,8 @@ class FileResult(NamedTuple):
     code_usages: tuple[tuple[str, str | None, str, int], ...] = ()
     # v17: имя получателя обёртки запуска в тексте (``_has_launch_marker``); None — граф выключен.
     launch_marker: bool | None = None
+    # (callee_name, line, via, kind) — вызовы из тела модуля (v20)
+    body_calls: tuple[tuple[str, int, str | None, str | None], ...] = ()
 
 
 class _BulkInsertStats:
@@ -9183,6 +9241,10 @@ def _process_single_file(
             ):
                 raw_calls.append((method_idx, callee_name, call_line, via, kind))
 
+    body_calls = (
+        tuple(_extract_module_body_calls(lines, methods, masked=masked, line_states=line_states)) if build_calls else ()
+    )
+
     # In-band: extract register movements from Document modules (no extra I/O)
     rel_path = info.relative_path
     movements = _extract_movements(content, info, rel_path, masked=masked)
@@ -9207,6 +9269,7 @@ def _process_single_file(
         header_comment,
         code_usages,
         launch_marker,
+        body_calls=body_calls,
     )
 
 
@@ -12303,9 +12366,12 @@ class IndexBuilder:
         # состава ФО и основной таблицы формы — объект любого из 47 видов (канонизатор ссылки на объект), строки
         # прав и состава ФО — на объект, а не на путь члена; новые виды `common_attribute_content` и
         # `template_query`, ссылки разделения общих реквизитов. Полный скан по mtime/size их не перечитал бы.
+        #
+        # v20 (v1.53.1) — назначения обработчиков по имени (`calls.call_kind='callback'`) и таблица
+        # `module_body_calls`: производные НЕИЗМЕННЫХ модулей.
         meta_row = conn.execute("SELECT value FROM index_meta WHERE key = 'builder_version'").fetchone()
         old_version = int(meta_row["value"]) if meta_row else 0
-        if old_version < 19:
+        if old_version < 20:
             # Need disk scan for the return count
             bsl_files = sorted(base.rglob("*.bsl"))
             logger.info(
@@ -12630,6 +12696,7 @@ class IndexBuilder:
                             conn.execute("DELETE FROM module_headers WHERE module_id = ?", (mod_id,))
                         except sqlite3.OperationalError:
                             pass  # table may not exist in v7 index
+                        conn.execute("DELETE FROM module_body_calls WHERE module_id = ?", (mod_id,))
                         conn.execute("DELETE FROM modules WHERE id = ?", (mod_id,))
 
                 # Insert new data
@@ -13163,6 +13230,7 @@ class IndexBuilder:
                             conn.execute("DELETE FROM module_headers WHERE module_id = ?", (mod_id,))
                         except sqlite3.OperationalError:
                             pass
+                        conn.execute("DELETE FROM module_body_calls WHERE module_id = ?", (mod_id,))
                         conn.execute("DELETE FROM modules WHERE id = ?", (mod_id,))
 
                 self._ensure_callee_key_column(conn)
@@ -13872,6 +13940,7 @@ class IndexBuilder:
             region_rows: list[tuple] = []
             header_rows: list[tuple] = []
             usage_rows: list[tuple] = []
+            body_call_rows: list[tuple] = []
             for r in results:
                 stats.modules += 1
                 stats.methods += len(r.methods)
@@ -13904,6 +13973,7 @@ class IndexBuilder:
                 # computed here for indexed, Cyrillic-aware case-insensitive lookup.
                 for object_ref, member_path, usage_kind, line in r.code_usages:
                     usage_rows.append((mod_id, object_ref, object_ref.lower(), member_path, usage_kind, line))
+                body_call_rows.extend((mod_id, *call) for call in r.body_calls)
 
             conn.executemany(
                 "INSERT OR REPLACE INTO methods "
@@ -13920,6 +13990,12 @@ class IndexBuilder:
                 conn.executemany(
                     "INSERT OR REPLACE INTO module_headers (module_id, header_comment) VALUES (?, ?)",
                     header_rows,
+                )
+            if body_call_rows:
+                conn.executemany(
+                    "INSERT INTO module_body_calls (module_id, callee_name, line, callee_via, call_kind) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    body_call_rows,
                 )
             if usage_rows:
                 conn.executemany(
@@ -14721,6 +14797,43 @@ class IndexReader:
                     if r[0]:
                         names.add(str(r[0]).casefold())
         return names
+
+    @_transient_safe(lambda: [])
+    def get_module_body_callers(self, proc_name: str, target_key: str | None = None) -> list[dict]:
+        """Вызовы процедуры из тела модулей (v20) по ``(file, line)``. ``target_key`` — ключ точно известной цели:
+        остаются только вызовы, которые ведут в её модуль. На индексе до v20 таблицы нет — пустой список."""
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    "SELECT b.callee_name, b.callee_via, b.call_kind, b.line, m.rel_path, m.object_name, m.category, "
+                    "m.module_type FROM module_body_calls b JOIN modules m ON m.id = b.module_id "
+                    "ORDER BY m.rel_path, b.line"
+                ).fetchall()
+                target = None
+                if rows and target_key:
+                    row = self._conn.execute(
+                        "SELECT rel_path, object_name, category, module_type FROM modules WHERE rel_path = ?",
+                        (target_key.rpartition("::")[0],),
+                    ).fetchone()
+                    if row is None:
+                        return []
+                    target = {k: row[i] for i, k in enumerate(("rel_path", "object_name", "category", "module_type"))}
+            except sqlite3.OperationalError as e:
+                if "no such table" in str(e):
+                    return []
+                raise
+        return [
+            {
+                "file": r[4],
+                "line": r[3],
+                "object_name": r[5],
+                "category": r[6],
+                "module_type": r[7],
+                "call_kind": r[2] or "call",
+            }
+            for r in rows
+            if _module_body_call_hits(r[0], r[1], r[4], proc_name, target)
+        ]
 
     @_transient_safe(lambda: None)
     def get_call_counts(self, path: str = "") -> dict | None:

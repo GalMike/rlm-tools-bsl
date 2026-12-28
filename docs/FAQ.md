@@ -221,6 +221,6 @@ rlm-bsl-index index info <path>
 
 - [QUICKSTART.md](QUICKSTART.md) — установка и первые шаги
 - [HELPERS.md](HELPERS.md) — полный список из 66 хелперов с примерами
-- [INDEXING.md](INDEXING.md) — устройство SQLite-индекса (33 таблицы + FTS5)
+- [INDEXING.md](INDEXING.md) — устройство SQLite-индекса (34 таблицы + FTS5)
 - [ARCHITECTURE.md](ARCHITECTURE.md) — общая архитектура
 - [full_analysis_prompt.md](full_analysis_prompt.md) — готовые E2E-промпты для типовых задач

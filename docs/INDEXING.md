@@ -313,7 +313,7 @@ $ rlm-bsl-index index drop D:\ERP\src
 
 ## 5. Структура индекса
 
-Индекс хранится в SQLite-базе `bsl_index.db` и содержит **33 таблицы** (4 основные + 17 метаданных + 1 навигационная + 4 reference-таблицы v12 + 1 code-usages-таблица v13 + **6 таблиц объявленного состава v16**) + виртуальную FTS5-таблицу для полнотекстового поиска. В v14 в таблицу `calls` добавлена колонка `callee_key` (стабильная привязка ребра к методу) — состав таблиц не изменился.
+Индекс хранится в SQLite-базе `bsl_index.db` и содержит **34 таблицы** (4 основные + 17 метаданных + 1 навигационная + 4 reference-таблицы v12 + 1 code-usages-таблица v13 + **6 таблиц объявленного состава v16**) + виртуальную FTS5-таблицу для полнотекстового поиска. В v14 в таблицу `calls` добавлена колонка `callee_key` (стабильная привязка ребра к методу) — состав таблиц не изменился.
 
 **v16 (v1.38.0) — девять изменений схемы, пересборка ОБЯЗАТЕЛЬНА.** Порог принудительной пересборки в `update` поднят с `old_version < 15` до `< 16`: без этого XML-производные таблицы не перечитались бы вовсе — `update` трогает их только при изменении самих XML, а XML не менялись.
 
@@ -370,7 +370,8 @@ $ rlm-bsl-index index drop D:\ERP\src
 собран до появления вида», а не «ссылок нет». Колонки `form_item`/`form_event` ридер читает `SELECT *`: на индексе
 v17 оба ключа строки — `None`.
 
-**v20 (v1.53.1) — пересборка ОБЯЗАТЕЛЬНА.** Схема та же, в `calls` появились строки `call_kind='callback'`:
+**v20 (v1.53.1) — пересборка ОБЯЗАТЕЛЬНА.** Порог принудительной пересборки в `update` поднят до `old_version < 20`. Новая таблица `module_body_calls` (34 + FTS5) — вызовы из тела модуля,
+кода после последней процедуры. В `calls` появились строки `call_kind='callback'`:
 обработчики, назначенные по имени (`Новый ОписаниеОповещения`, `ПодключитьОбработчикОжидания`). Индекс v19 продолжает
 работать без них; первый `index update` новой версией пересобирает его полностью.
 
@@ -477,6 +478,12 @@ mtime/size не перечитал бы.
 | `call_kind`   | TEXT (nullable, v17) | Вид ребра: NULL \| `member` \| `background` \| `background_dynamic` \| `callback` (v20) | `background` |
 
 Направление чтения: **caller → callee** (кто → кого). `callee_name` хранится as-is (имя или `Модуль.Метод`).
+
+**`module_body_calls` (v20)** — вызовы из тела модуля: `module_id`, `callee_name`, `line`, `callee_via`, `call_kind`
+(`NULL` либо `callback`), смысл колонок тот же, что у `calls`. Процедуры-владельца у такого кода нет, поэтому строки
+живут отдельно и в `callers` не входят: `find_callers_context` отдает их в `_meta.module_body_callers`. Ключа нет, при
+точно известной цели отбор идет по модулю: голое имя — только из своего модуля, `Модуль.Метод` — общий модуль цели,
+`Коллекция.X.Метод` — модуль менеджера цели.
 
 **Вид ребра (`call_kind`, v17):**
 
@@ -1604,7 +1611,7 @@ ERP-конфигурации не называл регистр сведений
 
 | Тип изменённых файлов | Затронутые таблицы |
 |------------------------|---------------------|
-| `.bsl` | `modules`, `methods`, `calls`, `methods_fts`, `regions`, `module_headers`, `register_movements`, `metadata_code_usages`, `extension_overrides` |
+| `.bsl` | `modules`, `methods`, `calls`, `module_body_calls`, `methods_fts`, `regions`, `module_headers`, `register_movements`, `metadata_code_usages`, `extension_overrides` |
 | `.xml`/`.mdo` в `EventSubscriptions/` | `event_subscriptions`, `metadata_references` (source_category=EventSubscriptions) |
 | `.xml`/`.mdo` в `ScheduledJobs/` | `scheduled_jobs` |
 | `.xml`/`.mdo` в объектных категориях (Catalogs, Documents, …) | `object_attributes`, `predefined_items`, `object_synonyms`, `metadata_references` (category-aware DELETE по затронутым) |
