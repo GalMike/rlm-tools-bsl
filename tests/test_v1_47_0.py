@@ -1231,11 +1231,11 @@ class TestIndexGeneration18:
     def test_builder_version_is_18(self):
         # v1.50.0: прежде здесь стояло BUILDER_VERSION == 18 — поколение индекса v19 (строка 18 таблицы недостач
         # проверяет `test_old_index_gaps_last_row_is_18`)
-        assert BI.BUILDER_VERSION == 19
+        assert BI.BUILDER_VERSION == 20
 
     def test_old_index_gaps_last_row_is_18(self):
         # v1.50.0: прежде здесь стояло OLD_INDEX_GAPS[-1] с порогом 18 == BUILDER_VERSION — последняя строка теперь 19
-        threshold, text = BI.OLD_INDEX_GAPS[-2]
+        threshold, text = BI.OLD_INDEX_GAPS[-3]
         assert threshold == 18 and BI.OLD_INDEX_GAPS[-1][0] == BI.BUILDER_VERSION
         assert text.strip()
         for word in ("callType", "форм", "журнал", "Метаданные", "переносом", "БГУ", "EDT"):
@@ -1248,7 +1248,7 @@ class TestIndexGeneration18:
         _downgrade_to_v17(db)
         res = IndexBuilder().update(str(base))
         # v1.50.0: прежде здесь стояло "schema upgrade v17->18" — пересборка идёт в текущее поколение v19
-        assert res["rebuild_reason"] == "schema upgrade v17->19", res
+        assert res["rebuild_reason"] == "schema upgrade v17->20", res
         con = sqlite3.connect(str(db))
         try:
             cols = {r[1] for r in con.execute("PRAGMA table_info(extension_overrides)")}
@@ -1257,7 +1257,7 @@ class TestIndexGeneration18:
             con.close()
         assert _V18_OVERRIDE_COLUMNS <= cols, cols
         # v1.50.0: прежде здесь стояло "18" — текущее поколение v19
-        assert version == "19"
+        assert version == "20"
 
     def test_start_warns_on_v17_index(self, tmp_path):
         import json

@@ -123,7 +123,7 @@ def _row_type_sets(row) -> list[str]:
     return _json_list(raw)
 
 
-BUILDER_VERSION = 19
+BUILDER_VERSION = 20
 
 # Недостачи индекса ПРЕЖНЕГО поколения по сравнению с текущим — одна строка на бамп.
 # rlm_start склеивает тексты всех строк с порогом выше версии индекса. Последняя строка
@@ -152,6 +152,11 @@ OLD_INDEX_GAPS: tuple[tuple[int, str], ...] = (
         "в нем нет ссылок на объекты общих картинок, элементов стиля, общих макетов, XDTO-пакетов, параметров "
         "сеанса, сервисов и прочих видов вне графа, ссылок состава общих реквизитов и запросов макетов СКД; "
         "состав ФО и права ролей записаны по путям членов, а не по объекту",
+    ),
+    (
+        20,
+        "граф вызовов не видит обработчиков, назначенных по имени (Новый ОписаниеОповещения, "
+        "ПодключитьОбработчикОжидания)",
     ),
 )
 
@@ -1071,7 +1076,7 @@ def _is_manager_module_key(key: str) -> bool:
 
 
 def _graph_kind_clause(prefix: str, manager_member: bool) -> str:
-    """Фильтр вида ребра графа (v17): прямой вызов и запуск со статическим адресатом, при
+    """Фильтр вида ребра графа (v17): прямой вызов, запуск со статическим адресатом и (v20) назначение обработчика, при
     ``manager_member`` — и член цепочки ``<…>.Менеджер.М(``. Прочие члены цепочки
     (``Объект.ОМ.Метод()``) и вычисляемые запуски в граф не попадают. ``prefix`` — ``'c.'`` или ``''``.
     Скобки обязательны: без них OR пропустил бы лишние строки в каждый запрос."""
@@ -1080,7 +1085,7 @@ def _graph_kind_clause(prefix: str, manager_member: bool) -> str:
     if manager_member:
         heads = ", ".join(f"'{h}'" for h in sorted(_MANAGER_MEMBER_HEADS_CF))
         member = f" OR ({kind} = 'member' AND py_casefold(substr({name}, 1, instr({name}, '.') - 1)) IN ({heads}))"
-    return f" AND ({kind} IS NULL OR {kind} = 'background'{member})"
+    return f" AND ({kind} IS NULL OR {kind} IN ('background', 'callback'){member})"
 
 
 # module_hint normalization for IndexReader.get_callers / find_call_hierarchy.
@@ -3975,6 +3980,83 @@ def _call_may_rewrite(code: str, name_cf: str, is_local: Callable[[], bool]) -> 
     return _mentions_name(code, name_cf) or _has_code_exec_call(code)
 
 
+# v20: обработчик, назначенный по имени. ``Новый ОписаниеОповещения(Имя, Модуль, Параметры, ИмяОбработкиОшибки,
+# МодульОбработкиОшибки)`` и ``ПодключитьОбработчикОжидания(Имя, Интервал, Однократно)``: у второго модуль — форма,
+# у которой он вызван (без получателя — своя).
+_CALLBACK_RE = re.compile(
+    r"\b(?:(?:Новый|New)\s+(?P<notify>ОписаниеОповещения|NotifyDescription)"
+    r"|(?:ПодключитьОбработчикОжидания|AttachIdleHandler))\s*\(",
+    re.IGNORECASE,
+)
+_CALLBACK_NAMES_CF: frozenset[str] = frozenset(
+    {"описаниеоповещения", "notifydescription", "подключитьобработчикожидания", "attachidlehandler"}
+)
+_OWN_MODULE_HEADS_CF: frozenset[str] = frozenset({"этотобъект", "этаформа", "thisobject", "thisform"})
+
+
+def _has_callback_marker(text: str) -> bool:
+    """В тексте есть имя, которым назначают обработчик (без учета регистра)."""
+    low = text.lower()
+    return any(name in low for name in _CALLBACK_NAMES_CF)
+
+
+def _callback_callee(name_arg: str, module_arg: str) -> str | None:
+    """Имя адресата в форме ``calls.callee_name``; ``None`` — имя метода не литерал либо модуль не задан.
+
+    Свой модуль — голое имя, идентификатор — ``Модуль.Метод``: их ключ находит общий резолвер прямых вызовов. Модуль,
+    заданный выражением (``Параметры.Форма``), статически неизвестен: голова пустая (``.Метод``), ключа у такой строки
+    нет, и она остаётся кандидатом по имени. Точка в ``callee_name`` всегда не больше одной."""
+    m = _LITERAL_ARG_RE.fullmatch(name_arg.strip())
+    module = module_arg.strip()
+    if m is None or not module:
+        return None
+    method = m.group(1).strip()
+    if not _IDENT_RE.fullmatch(method):
+        return None
+    if module.casefold() in _OWN_MODULE_HEADS_CF:
+        return method
+    return f"{module}.{method}" if _IDENT_RE.fullmatch(module) else f".{method}"
+
+
+def _extract_callback_edges(
+    body_lines: list[str], body_start: int, *, masked: list[str] | None = None
+) -> list[tuple[str, int, str | None, str]]:
+    """Обработчики, назначенные по имени в теле процедуры: ``(callee_name, line, None, 'callback')``.
+
+    ``line`` — строка с ``Новый ОписаниеОповещения(`` либо ``ПодключитьОбработчикОжидания(``. Учитываются только имена,
+    записанные литералом; вычисляемое имя ребра не даёт. ``masked`` — готовая маска тела."""
+    full = masked if masked is not None else mask_comments_and_strings(body_lines)
+    text_full = "\n".join(full)
+    text_keep: str | None = None
+    out: list[tuple[str, int, str | None, str]] = []
+    for m in _CALLBACK_RE.finditer(text_full):
+        if text_keep is None:
+            text_keep = "\n".join(mask_comments_and_strings(body_lines, keep_string_content=True))
+        line = body_start + 1 + text_full.count("\n", 0, m.start())
+        if m.group("notify"):
+            args = _split_call_args(text_keep, m.end(), 5) or []
+            args += [""] * (5 - len(args))
+            pairs = [(args[0], args[1]), (args[3], args[4])]
+        else:
+            args = _split_call_args(text_keep, m.end(), 1) or [""]
+            pairs = [(args[0], _receiver_before(text_full, m.start()))]
+        for name_arg, module_arg in pairs:
+            callee = _callback_callee(name_arg, module_arg)
+            if callee is not None and (callee, line, None, "callback") not in out:
+                out.append((callee, line, None, "callback"))
+    return out
+
+
+def _receiver_before(code: str, pos: int) -> str:
+    """Получатель метода на ``pos``: без точки перед именем — ``ЭтотОбъект``, одиночный идентификатор — он сам,
+    иначе весь отрезок до точки (выражение)."""
+    left = code[:pos].rstrip()
+    if not left.endswith("."):
+        return "ЭтотОбъект"
+    m = re.search(r"(\.\s*)?\b(\w+)\s*\.$", left[-200:])
+    return m.group(2) if m and m.group(1) is None else "."
+
+
 def _split_call_args(text: str, pos: int, need: int, limit: int = 2000) -> list[str] | None:
     """Первые ``need`` аргументов вызова, начиная сразу после '(' на ``pos``.
 
@@ -5136,6 +5218,8 @@ def _extract_calls_from_body(
     # Дедуп по строке ИМЕНИ (v1.47.0: ребро переноса перед скобкой пишется строкой имени и дедупится с её рёбрами).
     seen_q_at: dict[int, set[tuple[str, str | None, str | None]]] = {}
     seen_bare_at: dict[int, set[str]] = {}
+    # v20: в теле назначают обработчик по имени — отдельный проход нужен только таким телам, а имя видно уже здесь.
+    has_callbacks = False
     for idx, code in enumerate(full):
         # Все три регулярки вызова требуют «(» в той же строке: строка без нее ребер не дает.
         if "(" not in code:
@@ -5155,6 +5239,8 @@ def _extract_calls_from_body(
             before = _name_before_paren(full, idx)
             if before is not None and before[0].lower() not in _BSL_KEYWORDS_LOWER:
                 name, n_idx, n_pos = before
+                if name.lower() in _CALLBACK_NAMES_CF:
+                    has_callbacks = True
                 n_line = body_start + n_idx + 1
                 head = _head_before_dot(full, n_idx, n_pos)
                 if head is not None:
@@ -5202,8 +5288,11 @@ def _extract_calls_from_body(
         # Simple calls: FunctionName(
         for sm in _SIMPLE_CALL_RE.finditer(code):
             func_name = sm.group(1)
-            if func_name.lower() in _BSL_KEYWORDS_LOWER:
+            func_lower = func_name.lower()
+            if func_lower in _BSL_KEYWORDS_LOWER:
                 continue
+            if func_lower in _CALLBACK_NAMES_CF:
+                has_callbacks = True
             # v1.47.0 (Д12): точка перед именем через пробел или перевод строки (`Модуль.` ⏎ `Метод(`,
             # `Модуль. Метод(`, `Модуль .Метод(`, `Модуль` ⏎ `.Метод(`) — квалифицированное ребро со строкой ИМЕНИ, голого
             # нет; перед точкой не идентификатор (`…().` ⏎ `Метод(`, `…[…].` ⏎ `Метод(`) — ребра нет.
@@ -5240,6 +5329,8 @@ def _extract_calls_from_body(
                 seen_bare.add(func_name)
                 calls.append((func_name, line_number, None, None))
 
+    if has_callbacks:
+        calls.extend(_extract_callback_edges(lines[body_start:body_end], body_start, masked=full))
     if scan_launches:
         calls.extend(
             _extract_launch_edges(
@@ -13585,7 +13676,7 @@ class IndexBuilder:
         v17 — второй уровень, ``manager``: строки ``callee_via IS NOT NULL``, чья пара
         ``(callee_via, casefold(X))`` входит в ``changed_managers`` (модуль менеджера появился,
         исчез, перечитан; ``None`` — все). Уровень общих модулей пересчитывает только строки
-        ``callee_via IS NULL AND (call_kind IS NULL OR call_kind='background')``: иначе он
+        ``callee_via IS NULL`` вида ``NULL`` (прямой вызов), ``background`` и ``callback``: иначе он
         обнулил бы ключи менеджеров и «разрешил» бы члены цепочки.
 
         A correctness-first single scan (not ``LIKE 'A.%'``): the resolver matches
@@ -13603,7 +13694,7 @@ class IndexBuilder:
             # factories, and ``rowid`` is not always addressable by name.
             for row in conn.execute(
                 "SELECT rowid, callee_name, callee_key FROM calls WHERE instr(callee_name,'.')>0 "
-                "AND callee_via IS NULL AND (call_kind IS NULL OR call_kind='background')"
+                "AND callee_via IS NULL AND (call_kind IS NULL OR call_kind IN ('background', 'callback'))"
             ):
                 rowid, callee_name, stored = row[0], row[1], row[2]
                 a, _, b = callee_name.partition(".")
@@ -15093,7 +15184,8 @@ class IndexReader:
                 return _graph_kind_clause(prefix, manager_member) if self._has_call_kind else ""
 
             def _call_kind(r) -> str:
-                return "background" if self._has_call_kind and r["call_kind"] == "background" else "call"
+                kind = r["call_kind"] if self._has_call_kind else None
+                return kind if kind in ("background", "callback") else "call"
 
             # --- Exact (resolved) mode ---------------------------------------
             exact_key = None if name_only else self._resolve_target_key(proc_name, module_hint)

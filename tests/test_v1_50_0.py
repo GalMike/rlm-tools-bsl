@@ -1009,11 +1009,13 @@ def _set_generation(db_path, version: str) -> None:
 
 class TestIndexGeneration19:
     def test_builder_version_is_19(self):
-        assert BI.BUILDER_VERSION == 19
+        # v1.53.1: прежде здесь стояло BUILDER_VERSION == 19 — поколение индекса v20
+        assert BI.BUILDER_VERSION == 20
 
     def test_old_index_gaps_last_row_is_19(self):
-        threshold, text = BI.OLD_INDEX_GAPS[-1]
-        assert threshold == BI.BUILDER_VERSION == 19
+        # v1.53.1: прежде здесь стояло OLD_INDEX_GAPS[-1] — последняя строка теперь 20
+        threshold, text = BI.OLD_INDEX_GAPS[-2]
+        assert threshold == 19 and BI.OLD_INDEX_GAPS[-1][0] == BI.BUILDER_VERSION
         assert text.strip() and not text.rstrip().endswith(".")
         for word in ("общих картинок", "ФО", "общих реквизитов", "СКД"):
             assert word in text, word
@@ -1025,10 +1027,10 @@ class TestIndexGeneration19:
         db = IndexBuilder().build(str(base), build_calls=True)
         _set_generation(db, "18")
         res = IndexBuilder().update(str(base))
-        assert res["rebuild_reason"] == "schema upgrade v18->19", res
+        assert res["rebuild_reason"] == "schema upgrade v18->20", res
         assert _rows(db, "SELECT value FROM index_meta WHERE key IN ('version', 'builder_version')") == [
-            ("19",),
-            ("19",),
+            ("20",),
+            ("20",),
         ]
 
     def test_start_warns_on_v18_index(self, tmp_path):

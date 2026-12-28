@@ -42,10 +42,12 @@ from rlm_tools_bsl.bsl_index import (
     _MANAGER_CALL_RE,
     _REGISTER_CATALOG_DIRS,
     _REGISTER_REF_HEADS,
+    _extract_callback_edges,
     _extract_calls_from_body,
     _blank_signature_tail,
     _extract_header_comment,
     file_matches_index_stat,
+    _has_callback_marker,
     _has_launch_marker,
     _is_chain_member,
     _is_chain_member_in_lines,
@@ -1546,7 +1548,7 @@ def _ext_row_matches(
     как ``_graph_kind_clause``: член цепочки — только ``<…>.Менеджер.М(`` и в точном режиме только
     у цели в модуле менеджера; вычисляемый запуск — никогда. ``exact_only`` (v1.45.0, Д5) —
     неэкспортная цель: строка годится только точным ребром ``key == target_key``."""
-    if kind not in (None, "background"):
+    if kind not in (None, "background", "callback"):
         if kind != "member" or not _is_manager_member(callee_name):
             return False
         if target_key is not None and not _is_manager_module_key(target_key):
@@ -5747,11 +5749,38 @@ def make_bsl_helpers(
         callers: list[dict] = []
         own_call_re = re.compile(r"(?<!\w)" + name_esc + r"\s*\(", re.IGNORECASE)
 
+        def _add_caller(rel: str, info: BslFileInfo, proc: dict, line_idx: int, lines: list[str], kind: str) -> None:
+            callers.append(
+                {
+                    "file": rel,
+                    "caller_name": proc["name"],
+                    "caller_is_export": proc["is_export"],
+                    "line": line_idx + 1,  # 1-based
+                    "context": lines[line_idx].rstrip(),
+                    "object_name": info.object_name,
+                    "category": info.category,
+                    "module_type": info.module_type,
+                    "call_kind": kind,
+                }
+            )
+
+        def _callback_lines(lines: list[str], proc: dict) -> set[int]:
+            """Строки (0-based) процедуры, где искомый метод назначен обработчиком по имени. Неэкспортную цель
+            назначить может только свой модуль — адресат без точки."""
+            start, end = proc["line"], (proc["end_line"] or len(lines) + 1) - 1
+            found: set[int] = set()
+            for callee, line, _via, _kind in _extract_callback_edges(lines[start:end], start):
+                name = callee if non_export_scope or "." in proc_name else callee.rpartition(".")[2]
+                if name.lower() == proc_lower:
+                    found.add(line - 1)
+            return found
+
         for rel, info in page_files:
             try:
                 content = _ext_read_file(rel)
                 lines = content.splitlines()
                 procs = extract_procedures(rel)
+                has_callbacks = _has_callback_marker(content)
 
                 if non_export_scope:
                     # Неэкспортная цель: только вызов по имени без точки. Точка перед именем ищется по
@@ -5760,23 +5789,14 @@ def make_bsl_helpers(
                     masked = mask_comments_and_strings(lines)
                     for proc in procs:
                         body_end = proc["end_line"] if proc["end_line"] else len(lines)
+                        callback_lines = _callback_lines(lines, proc) if has_callbacks else ()
                         for line_idx in range(proc["line"], min(body_end, len(masked))):
+                            if line_idx in callback_lines:
+                                _add_caller(rel, info, proc, line_idx, lines, "callback")
                             for m in own_call_re.finditer(masked[line_idx]):
                                 if _is_chain_member_in_lines(masked, line_idx, m.start()):
                                     continue
-                                callers.append(
-                                    {
-                                        "file": rel,
-                                        "caller_name": proc["name"],
-                                        "caller_is_export": proc["is_export"],
-                                        "line": line_idx + 1,
-                                        "context": lines[line_idx].rstrip(),
-                                        "object_name": info.object_name,
-                                        "category": info.category,
-                                        "module_type": info.module_type,
-                                        "call_kind": "call",
-                                    }
-                                )
+                                _add_caller(rel, info, proc, line_idx, lines, "call")
                                 break  # one match per line is enough
                     continue
 
@@ -5791,32 +5811,21 @@ def make_bsl_helpers(
                     # Skip the definition line itself
                     body_start = proc["line"]  # 1-based, this is the def line
                     body_end = proc["end_line"] if proc["end_line"] else len(lines)
+                    callback_lines = _callback_lines(lines, proc) if has_callbacks else ()
 
                     for line_idx in range(body_start, body_end):  # body_start is def line (skip it)
                         if line_idx >= len(lines):
                             break
-                        raw_line = lines[line_idx]
+                        if line_idx in callback_lines:
+                            _add_caller(rel, info, proc, line_idx, lines, "callback")
                         cleaned = scan_dict.get(line_idx + 1, "")
                         if not cleaned.strip():
                             continue
 
                         for pattern in call_patterns:
                             if pattern.search(cleaned):
-                                callers.append(
-                                    {
-                                        "file": rel,
-                                        "caller_name": proc["name"],
-                                        "caller_is_export": proc["is_export"],
-                                        "line": line_idx + 1,  # 1-based
-                                        "context": raw_line.rstrip(),
-                                        "object_name": info.object_name,
-                                        "category": info.category,
-                                        "module_type": info.module_type,
-                                        # v1.42.0: ключ безусловный; запуски по имени живут в
-                                        # строковых литералах и FS-маршруту не видны.
-                                        "call_kind": "call",
-                                    }
-                                )
+                                # Запуски фоновых заданий по имени FS-маршруту не видны.
+                                _add_caller(rel, info, proc, line_idx, lines, "call")
                                 break  # one match per line is enough
             except Exception:
                 pass
@@ -7035,7 +7044,7 @@ def make_bsl_helpers(
                 # `<…>.Менеджер.М(` — кандидат по имени без ключа, как в индексе (_graph_kind_clause).
                 by_short.setdefault(_sql_nocase(callee.rpartition(".")[2]), []).append(i)
                 continue
-            if kind not in (None, "background") or not callee:
+            if kind not in (None, "background", "callback") or not callee:
                 continue
             info = phase2["module_info"].get(rel)
             caller = callers_info.get(rel)
@@ -7147,7 +7156,7 @@ def make_bsl_helpers(
                     "category": info.category,
                     "module_type": info.module_type,
                     "edge_exact": target_key is not None and key == target_key,
-                    "call_kind": "background" if kind == "background" else "call",
+                    "call_kind": kind if kind in ("background", "callback") else "call",
                 }
             )
         out.sort(key=lambda d: (d["file"], d["line"], d["call_kind"]))
@@ -7814,6 +7823,8 @@ def make_bsl_helpers(
                 if kind == "member":
                     c["value_methods"] += 1
                     continue
+                if kind == "callback":
+                    continue  # назначение обработчика — не вызов: основной слой его тоже не проверяет
                 if kind in ("background", "background_dynamic"):
                     # Собственный контекст фазы 2 ∪ текущий наследуемый контекст основной
                     # конфигурации (заимствованный объект); до счетчиков и классификации.
@@ -25493,6 +25504,9 @@ def make_bsl_helpers(
         "  #   вызывающих). Аудит find_unresolved_calls(reasons=['dynamic_name','unsupported_name_form'])\n"
         "  #   разделяет эти случаи; неполнота контекста — в partial/_meta.reasons, не в dynamic_name.\n"
         "  #   Без индекса (FS-маршрут) запуски по имени не видны.\n"
+        "  #   'callback' — процедуру НАЗНАЧАЮТ обработчиком: Новый ОписаниеОповещения('Метод', Модуль) (и обработчик\n"
+        "  #   ошибки) либо ПодключитьОбработчикОжидания('Метод'); строка — место назначения, видно и без индекса.\n"
+        "  #   Имя метода, заданное не литералом, ребра не дает.\n"
         "  # РАСШИРЕНИЯ: сессия основной конфигурации с расширениями (индекс v17): вызывающие из\n"
         "  #   модулей расширений идут после строк индекса (file вида ../cfe/...), их число —\n"
         "  #   _meta.extension_rows; module_hint=путь модуля расширения — вызывающие процедуры\n"
@@ -25622,6 +25636,7 @@ def make_bsl_helpers(
         "  #   resolved=True — привязан по стабильному target_key; False — совпал по имени (recall).\n"
         "  # ВИД РЕБРА: c['call_kind']='background' — вызывающий ЗАПУСКАЕТ процедуру по имени\n"
         "  #   (ФоновыеЗадания.Выполнить, ДлительныеОперации.*), строка — место запуска; 'call' — вызов.\n"
+        "  #   'callback' — вызывающий назначает процедуру обработчиком (ОписаниеОповещения, обработчик ожидания).\n"
         "  #   Вычисляемые имена и неподдержанные литералы статического ребра не дают:\n"
         "  #   find_unresolved_calls(reasons=['dynamic_name','unsupported_name_form']).\n"
         "  # РАСШИРЕНИЯ: спуск идет и в вызывающих из расширений; _meta.extension_layer='partial' — ответ неполный.",
@@ -25680,7 +25695,8 @@ def make_bsl_helpers(
         "  #   page_unit='files' — FS-маршрут: offset/limit/has_more — в ФАЙЛАХ, total_callers — строки\n"
         "  #   страницы (total_callers=None): листай offset += limit, пока has_more.\n"
         "  # ВИД РЕБРА: el['call_kind'] — 'background' (узел ЗАПУСКАЕТ следующий по имени:\n"
-        "  #   ФоновыеЗадания.Выполнить, ДлительныеОперации.*) либо 'call'; у to — None, как call_line.\n"
+        "  #   ФоновыеЗадания.Выполнить, ДлительныеОперации.*), 'callback' (узел назначает следующий обработчиком:\n"
+        "  #   ОписаниеОповещения, ПодключитьОбработчикОжидания) либо 'call'; у to — None, как call_line.\n"
         "  #   Запуск по вычисляемому имени ребра не дает: find_unresolved_calls(reasons=['dynamic_name']).\n"
         "  # РАСШИРЕНИЯ: спуск идет и в вызывающих из расширений; _meta.extension_layer='partial' — ответ\n"
         "  #   неполный (промах — budget_exceeded=True). Подсказка-путь модуля расширения без названного\n"

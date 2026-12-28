@@ -105,7 +105,7 @@ class TestSchemaV17:
     def test_builder_version_and_gap_table(self):
         # v1.47.0: прежде здесь стояло BUILDER_VERSION == 17 — поколение индекса v18
         # v1.50.0: прежде здесь стояло BUILDER_VERSION == 18 — поколение индекса v19
-        assert BUILDER_VERSION == 19
+        assert BUILDER_VERSION == 20
         # последняя строка таблицы недостач несёт порог текущей версии: бамп без новой
         # строки ронял бы этот тест, а не выдавал старый текст
         assert OLD_INDEX_GAPS[-1][0] == BUILDER_VERSION
@@ -144,7 +144,7 @@ class TestSchemaV17:
         try:
             # v1.47.0: прежде здесь стояло 17 — фикстура собирает индекс текущим сборщиком (v18)
             # v1.50.0: прежде здесь стояло 18 — текущий сборщик v19
-            assert r.builder_version == 19
+            assert r.builder_version == 20
             assert r.has_call_audit is True
         finally:
             r.close()
@@ -155,7 +155,7 @@ class TestSchemaV17:
         try:
             # v1.47.0: прежде здесь стояло 17 — фикстура собирает индекс текущим сборщиком (v18)
             # v1.50.0: прежде здесь стояло 18 — текущий сборщик v19
-            assert r.builder_version == 19
+            assert r.builder_version == 20
             assert r.has_call_audit is False  # схема v17 есть, граф выключен
         finally:
             r.close()
