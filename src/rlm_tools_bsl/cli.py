@@ -11,6 +11,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -340,6 +341,7 @@ def _cmd_info(args: argparse.Namespace) -> None:
         check_index_strict,
         get_index_db_path,
         index_incomplete,
+        is_corrupt_index_error,
         stats_indicate_load_failure,
     )
     from rlm_tools_bsl.cache import _paths_hash
@@ -363,9 +365,22 @@ def _cmd_info(args: argparse.Namespace) -> None:
         print("  Status:   incomplete/building — rebuild required")
         return
 
-    reader = IndexReader(db_path)
-    stats = reader.get_statistics()
-    reader.close()
+    try:
+        reader = IndexReader(db_path)
+        try:
+            stats = reader.get_statistics()
+        finally:
+            reader.close()
+    except sqlite3.DatabaseError as exc:
+        if not is_corrupt_index_error(exc):
+            raise
+        print(f"Index: {db_path}")
+        print("  Status:   damaged — rebuild required")
+        print(
+            f'Error: индекс поврежден ({exc}). Пересоберите: rlm-bsl-index index build "{base_path}"',
+            file=sys.stderr,
+        )
+        sys.exit(1)
     # Post-read recheck (codex High follow-up): a concurrent rebuild may set the marker
     # DURING get_statistics; in the [empty tables + stale meta] window
     # stats_indicate_load_failure is False, so re-check the marker too (mirror rlm_start).

@@ -11400,6 +11400,25 @@ def _remove_stale_spools(index_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 # IndexBuilder
 # ---------------------------------------------------------------------------
+def is_corrupt_index_error(exc: BaseException) -> bool:
+    """Ошибка SQLite говорит о повреждённом файле базы (``SQLITE_CORRUPT``, ``SQLITE_NOTADB``).
+
+    По тексту: ``sqlite_errorcode`` появился только в Python 3.11. ``OperationalError`` (занятая база, нет места, отказ
+    ввода-вывода) — тоже ``DatabaseError``, но файл при ней может быть цел, поэтому повреждением не считается."""
+    if not isinstance(exc, sqlite3.DatabaseError) or isinstance(exc, sqlite3.OperationalError):
+        return False
+    text = str(exc)
+    return "malformed" in text or "not a database" in text
+
+
+def _remove_index_files(db_path: Path) -> None:
+    """Удалить файл индекса вместе с его журналами: журнал прежней базы рядом с новой SQLite принял бы за её журнал."""
+    db_path.unlink()
+    for suffix in ("-journal", "-wal", "-shm"):
+        with contextlib.suppress(FileNotFoundError):
+            db_path.with_name(db_path.name + suffix).unlink()
+
+
 class IndexBuilder:
     """Builds and incrementally updates the SQLite method index."""
 
@@ -11483,9 +11502,14 @@ class IndexBuilder:
             valid = False
         if valid:
             return
+        self._discard_corrupt_db(db_path)
+
+    @staticmethod
+    def _discard_corrupt_db(db_path: Path) -> None:
+        """Удалить негодный файл индекса перед пересозданием; занятый открытой сессией — ``RuntimeError`` с советом."""
         logger.warning("build: existing index at %s is invalid/incompatible — recreating", db_path)
         try:
-            db_path.unlink()
+            _remove_index_files(db_path)
         except OSError as exc:
             # Windows: a live handle (very unlikely on a corrupt file) blocks unlink.
             raise RuntimeError(
@@ -11570,7 +11594,8 @@ class IndexBuilder:
 
     def _finalize_build_best_effort(self, conn: sqlite3.Connection) -> None:
         """Commit any pending writes, then ANALYZE + VACUUM (best-effort), then clear the
-        marker. The leading commit makes finalize SELF-CONTAINED — VACUUM cannot run inside
+        marker. Повреждённая база — исключение: такой индекс готовым не объявляется, ошибка уходит в ``_build_locked``.
+        The leading commit makes finalize SELF-CONTAINED — VACUUM cannot run inside
         an open transaction. (Verified empirically: callers already commit before this and
         ANALYZE runs in autocommit — ``conn.in_transaction`` is False after it — so VACUUM
         already succeeds today; the commit is defensive against a future caller leaving a
@@ -11586,6 +11611,8 @@ class IndexBuilder:
         try:
             conn.commit()
         except sqlite3.Error as exc:
+            if is_corrupt_index_error(exc):
+                raise
             logger.warning("finalize: pre-VACUUM commit failed (best-effort): %s", exc)
         for stmt in ("ANALYZE", "VACUUM"):
             if stmt == "VACUUM" and not self._vacuum_worthwhile(conn):
@@ -11593,6 +11620,8 @@ class IndexBuilder:
             try:
                 conn.execute(stmt)
             except sqlite3.Error as exc:
+                if is_corrupt_index_error(exc):
+                    raise
                 logger.warning("%s failed (best-effort): %s", stmt, exc)
         self._finish_inplace_rebuild(conn)
 
@@ -11686,12 +11715,33 @@ class IndexBuilder:
         schema is cleared IN PLACE under a ``build_in_progress`` marker (concurrent old
         readers degrade via ``_transient_safe``; new sessions are refused until done).
         Self-heal unlinks ONLY a corrupt/incompatible file (no healthy reader can hold
-        it). M1: the connection lifecycle is wrapped in try/finally so a mid-build
-        exception never leaks the handle / WAL."""
+        it). Дешёвая проба ``_self_heal_db`` читает одну ``index_meta``; повреждение остальных страниц всплывает при
+        очистке или записи — тогда файл удаляется и сборка повторяется с пустого, ровно один раз."""
         # Self-heal: recreate only a corrupt/incompatible file. Normal path NEVER
         # unlinks → no Windows reader clash (the actual root of H1).
         self._self_heal_db(db_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        args = (base_path, db_path, build_calls, build_metadata, build_fts, build_synonyms)
+        try:
+            return self._build_inplace(*args)
+        except sqlite3.DatabaseError as exc:
+            if not is_corrupt_index_error(exc):
+                raise
+            logger.warning("build: index at %s is damaged (%s)", db_path, exc)
+        self._discard_corrupt_db(db_path)
+        return self._build_inplace(*args)
+
+    def _build_inplace(
+        self,
+        base_path: str,
+        db_path: Path,
+        build_calls: bool,
+        build_metadata: bool,
+        build_fts: bool,
+        build_synonyms: bool,
+    ) -> Path:
+        """Одна попытка сборки на месте. M1: the connection lifecycle is wrapped in try/finally so a mid-build
+        exception never leaks the handle / WAL."""
         conn = sqlite3.connect(str(db_path))
         try:
             # v1.48.0: дайджесты входов для снимка (_InputFingerprint) у крупной выгрузки — в фоне, у малой — в конце
@@ -12089,6 +12139,13 @@ class IndexBuilder:
             # later builds/updates in the same process.
             conn = sqlite3.connect(str(db_path))  # M1: closed in finally
             return self._update_locked(base_path, db_path, conn, operation)
+        except sqlite3.DatabaseError as exc:
+            if not is_corrupt_index_error(exc):
+                raise
+            raise RuntimeError(
+                f"Индекс {db_path} поврежден ({exc}), обновить его нельзя. "
+                f'Пересоберите: rlm-bsl-index index build "{base_path}"'
+            ) from exc
         finally:
             try:
                 operation.close()

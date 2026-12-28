@@ -21,6 +21,7 @@ from rlm_tools_bsl.bsl_index import (
     get_index_db_path,
     get_index_dir,
     index_incomplete,
+    is_corrupt_index_error,
 )
 from rlm_tools_bsl.cache import _paths_hash
 
@@ -536,6 +537,131 @@ class TestIncompleteRecovery:
 # =====================================================================
 # Finding #1d (v1.26.0): defensive reader (_transient_safe + ZERO_STATS + gate)
 # =====================================================================
+
+
+def _damage_page(db_path, name):
+    """Испортить корневую страницу таблицы или индекса *name*: заголовок файла и ``index_meta`` остаются целыми."""
+    conn = sqlite3.connect(str(db_path))
+    page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name = ?", (name,)).fetchone()[0]
+    size = conn.execute("PRAGMA page_size").fetchone()[0]
+    conn.close()
+    with open(db_path, "r+b") as f:
+        f.seek((page - 1) * size)
+        f.write(b"\xff" * size)
+
+
+def _tables(db_path):
+    """Содержимое таблиц индекса без служебной ``index_meta`` (в ней время сборки)."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        names = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
+        return {
+            n: sorted(map(repr, conn.execute(f'SELECT * FROM "{n}"')))
+            for n in names
+            if n != "index_meta" and "_fts" not in n and not n.startswith("sqlite_")
+        }
+    finally:
+        conn.close()
+
+
+class TestDamagedIndex:
+    """Повреждена страница внутри файла: ``index_meta`` читается, поэтому дешёвая проба считает индекс исправным."""
+
+    @pytest.fixture
+    def built(self, tmp_bsl_project, monkeypatch):
+        monkeypatch.setenv("RLM_INDEX_DIR", str(tmp_bsl_project / ".idx"))
+        return str(tmp_bsl_project), IndexBuilder().build(str(tmp_bsl_project))
+
+    @pytest.mark.parametrize("page_of", ["modules", "methods", "calls", "methods_fts_data", "idx_meth_module"])
+    def test_build_recreates_it(self, built, page_of):
+        base, db_path = built
+        healthy = _tables(db_path)
+        _damage_page(db_path, page_of)
+        IndexBuilder().build(base)
+        assert _tables(db_path) == healthy
+        assert index_incomplete(db_path) is False
+
+    def test_rebuild_is_tried_once(self, built, monkeypatch):
+        base, _db_path = built
+        calls = []
+
+        def damaged(self, *args):
+            calls.append(args)
+            raise sqlite3.DatabaseError("database disk image is malformed")
+
+        monkeypatch.setattr(IndexBuilder, "_build_inplace", damaged)
+        with pytest.raises(sqlite3.DatabaseError):
+            IndexBuilder().build(base)
+        assert len(calls) == 2
+
+    def test_busy_database_is_not_removed(self, built, monkeypatch):
+        base, db_path = built
+
+        def busy(self, *args):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(IndexBuilder, "_build_inplace", busy)
+        with pytest.raises(sqlite3.OperationalError):
+            IndexBuilder().build(base)
+        assert db_path.exists()
+
+    def test_damage_found_at_finalize_is_not_success(self, built):
+        """Повреждение, всплывшее на ANALYZE/VACUUM, не снимает маркер незавершённой сборки."""
+
+        class Conn:
+            def commit(self):
+                pass
+
+            def execute(self, sql, *args):
+                if sql == "ANALYZE":
+                    raise sqlite3.DatabaseError("database disk image is malformed")
+                raise AssertionError(sql)
+
+        with pytest.raises(sqlite3.DatabaseError):
+            IndexBuilder()._finalize_build_best_effort(Conn())
+
+    def test_leftover_journals_are_removed(self, built):
+        base, db_path = built
+        db_path.write_bytes(b"garbage" * 100)
+        leftovers = [db_path.with_name(db_path.name + s) for s in ("-journal", "-wal", "-shm")]
+        for path in leftovers:
+            path.write_bytes(b"old")
+        IndexBuilder()._self_heal_db(db_path)
+        assert not db_path.exists()
+        assert not any(p.exists() for p in leftovers)
+
+    def test_update_advises_rebuild(self, built):
+        base, db_path = built
+        _damage_page(db_path, "modules")
+        with pytest.raises(RuntimeError, match="index build") as err:
+            IndexBuilder().update(base)
+        assert str(db_path) in str(err.value)
+        # Блокировка снята: следующая сборка проходит.
+        IndexBuilder().build(base)
+
+    def test_cli_info_and_update(self, built, monkeypatch, capsys):
+        from rlm_tools_bsl import cli
+
+        base, db_path = built
+        conn = sqlite3.connect(str(db_path))
+        names = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE tbl_name = 'modules'")]
+        conn.close()
+        for name in names:  # счётчики info читаются и по индексам таблицы
+            _damage_page(db_path, name)
+        for command in ("info", "update"):
+            monkeypatch.setattr("sys.argv", ["rlm-bsl-index", "index", command, base])
+            with pytest.raises(SystemExit) as stop:
+                cli.main()
+            assert stop.value.code == 1
+            assert "rlm-bsl-index index build" in capsys.readouterr().err
+
+    def test_error_classes(self):
+        assert is_corrupt_index_error(sqlite3.DatabaseError("database disk image is malformed"))
+        assert is_corrupt_index_error(sqlite3.DatabaseError("file is not a database"))
+        assert not is_corrupt_index_error(sqlite3.OperationalError("database is locked"))
+        assert not is_corrupt_index_error(sqlite3.IntegrityError("UNIQUE constraint failed: t.x"))
+        assert not is_corrupt_index_error(ValueError("malformed"))
 
 
 class TestDefensiveReader:
